@@ -163,6 +163,8 @@ class CarRepository:
         for row in result:
             car = dict(row)
             car.update({
+                "year_value": car["year"], "mileage_value": car["mileage"],
+                "price_value": car["price"],
                 "id": car.pop("listing_id"), "year": car.pop("year_text"),
                 "engine": car.pop("engine_text"), "mileage": car.pop("mileage_text"),
                 "price": car.pop("price_text"), "images": json.loads(car.pop("images_json")),
