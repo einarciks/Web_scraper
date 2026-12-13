@@ -56,6 +56,12 @@ CSS = """
 .filter-chips {display: flex; flex-wrap: wrap; gap: 6px;}
 .filter-chips span {background: rgba(128,128,128,.14); border-radius: 999px; padding: 3px 12px; font-size: .85rem;}
 @media (max-width: 800px) {.car-card {grid-template-columns: minmax(0, 1fr);}}
+/* The -/+ buttons leave room for only two digits in the narrow sidebar columns. */
+[data-testid="stSidebar"] [data-testid="stNumberInputStepDown"],
+[data-testid="stSidebar"] [data-testid="stNumberInputStepUp"] {display: none;}
+[data-testid="stSidebar"] [data-testid="stNumberInputField"] {padding-left: 8px; padding-right: 0;}
+/* The "Press Enter" hint is drawn on top of the typed number. */
+[data-testid="stSidebar"] [data-testid="stNumberInput"] [data-testid="InputInstructions"] {display: none;}
 </style>
 """
 
