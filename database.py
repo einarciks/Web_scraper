@@ -53,6 +53,13 @@ class CarRepository:
             );
             CREATE INDEX IF NOT EXISTS idx_cars_search
                 ON cars(make, model, year, price, engine_capacity, mileage);
+            -- Which listings each complete SS.lv search returned. cars.model is not
+            -- enough: a later "325" search relabels cars found by "3-series".
+            CREATE TABLE IF NOT EXISTS searches (
+                make TEXT NOT NULL, model TEXT NOT NULL, listing_ids TEXT NOT NULL,
+                scraped_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (make, model)
+            );
             """
         )
         self.connection.commit()
@@ -106,6 +113,26 @@ class CarRepository:
         self.connection.commit()
         return len(rows)
 
+    def save_search(self, make, model, listing_ids):
+        """Remember the result of a complete SS.lv search."""
+        self.connection.execute(
+            "INSERT OR REPLACE INTO searches (make, model, listing_ids) VALUES (?, ?, ?)",
+            (make.lower(), model.lower(), json.dumps(sorted(str(i) for i in listing_ids))),
+        )
+        self.connection.commit()
+
+    def get_search(self, make, model, max_age_hours):
+        """Return (listing ids, age in minutes), or None if there is no recent search."""
+        row = self.connection.execute(
+            """
+            SELECT listing_ids, (julianday('now') - julianday(scraped_at)) * 1440 AS age
+            FROM searches WHERE make = ? AND model = ?
+            """, (make.lower(), model.lower()),
+        ).fetchone()
+        if row is None or row["age"] >= max_age_hours * 60:
+            return None
+        return json.loads(row["listing_ids"]), max(0, int(row["age"]))
+
     def remove_missing_cars(self, make, model, active_ids):
         """Remove cars absent from a complete SS.lv result set for one make/model."""
         parameters = [make.lower(), model.lower()]
@@ -121,7 +148,7 @@ class CarRepository:
     def search(self, make=None, model=None, min_year=None, max_year=None,
                min_price=None, max_price=None, min_cap=None, max_cap=None,
                min_mileage=None, max_mileage=None, gearbox=None, body_type=None,
-               color=None):
+               color=None, listing_ids=None):
         """Return cars using only SQL filters and bound parameters."""
         where, params = [], []
 
@@ -133,12 +160,15 @@ class CarRepository:
                 where.append(f"{column} <= ?")
                 params.append(maximum)
 
+        if listing_ids is not None:
+            where.append("listing_id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps([str(i) for i in listing_ids]))
         if make:
             where.append("make = ?")
             params.append(make.lower())
         if model:
-            where.append("model LIKE ?")
-            params.append(f"%{model.lower()}%")
+            where.append("model = ?")
+            params.append(model.lower())
         range_filter("year", min_year, max_year)
         range_filter("price", min_price, max_price)
         range_filter("engine_capacity", min_cap, max_cap)

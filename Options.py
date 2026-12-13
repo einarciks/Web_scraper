@@ -53,11 +53,3 @@ CarMakes = {
     "Moskvich": "moskvich",
     "Vaz": "vaz",
 }
-
-CarModels = {
-    "alfa-romeo": ["all", "159", "33","147", "155", "156", "164", "166", "75", "90", "145", "146", "Brera", "CrossWagon", "Giulia", "Stelvio", "GT", "GTV", "MiTo", "Spider"],
-    "audi": ["ALL","A1","A2","A3", "A4", "A5", "A6", "A7", "A8","Q2", "Q3", "Q5", "Q7", "Q8", "TT", "RS3", "RS4", "RS5", "RS6", "RS7", "S3", "S4", "S5", "S6", "S7", "S8", "V8", "E-tron", "R8", "Allroad", "Cabriolet", "Cabrio", "Coupe", "Quattro", "80", "90", "100", "200", "4000"],
-    "bmw": ["ALL","1-Series", "2-Series", "3-Series", "4-Series", "5-Series", "6-Series", "7-Series","8-Series","Z-Series","M-Series","X-Series","I-Series", "X1", "X2", "X3", "X4", "X5", "X6", "X7", "XM", "Z3", "Z4", "M2", "M3", "M4", "M5", "M6", "M8", "I3","I3S", "i8", "116", "118", "120", "130", "135", "216","218","220","225","228","230","235","316", "318", "320", "323","324", "325", "328", "330", "335", "340", "418", "420", "428", "430", "435", "440", "518", "520", "523", "524", "525", "528", "530", "535", "540", "545", "550", "628", "630", "635", "640", "645", "650", "728", "730", "732", "735", "740", "745", "750", "760"],
-    "chevrolet": ["Aveo", "Camaro", "Captiva", "Cruze", "Epica", "Lacetti", "Malibu", "Orlando", "Spark", "Tahoe", "Traverse"],
-    "chrysler": ["300C", "Pacifica", "Voyager"],  
-}

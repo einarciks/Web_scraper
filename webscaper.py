@@ -33,6 +33,30 @@ def create_session():
     return session
 
 
+def get_models(make_slug):
+    """Return {model name: URL slug} as listed on the SS.lv page of one make."""
+    path = f"/en/transport/cars/{make_slug}/"
+    with create_session() as session:
+        response = session.get("https://www.ss.lv" + path, timeout=10)
+        response.raise_for_status()
+    soup = BeautifulSoup(response.text, 'html.parser')
+    # Link texts start with the make, e.g. "Land Rover Defender".
+    prefix = make_slug.replace("-", " ") + " "
+    models = {}
+    for link in soup.find_all("a", href=True):
+        match = re.fullmatch(re.escape(path) + r"([^/]+)/", link["href"])
+        if not match or match.group(1) in ("search", "rss", "exchange", "all"):
+            continue
+        name = link.get_text(strip=True)
+        if name.lower().startswith(prefix):
+            name = name[len(prefix):]
+        models[name] = match.group(1)
+    # An empty answer is an error, so that it does not get cached by the caller.
+    if not models:
+        raise ValueError(f"No models found on SS.lv for {make_slug}")
+    return models
+
+
 def scrape_ad_details(link, session):
     try:
         response = session.get(link, timeout=10)
@@ -54,7 +78,8 @@ def scrape_ad_details(link, session):
         }
 
         for td_id, field_name in field_map.items():
-            elem = soup.find("td", id=td_id)
+            # Not only <td>: the price (tdo_8) is a <span>.
+            elem = soup.find(id=td_id)
             if elem:
                 details[field_name] = elem.text.strip()
 
@@ -92,11 +117,9 @@ def process_single_ad(ad, session):
         if not link:
             return None
 
-        td_elements = ad.find_all("td", class_=["msga2-o", "msga2-r"])
-        year_fallback    = td_elements[0].text.strip() if len(td_elements) > 0 else "Nav"
-        engine_fallback  = td_elements[1].text.strip() if len(td_elements) > 1 else "Nav"
-        mileage_fallback = td_elements[2].text.strip() if len(td_elements) > 2 else "Nav"
-        price_fallback   = td_elements[3].text.strip() if len(td_elements) > 3 else "Nav"
+        # Series pages have an extra "Model" column first, so count from the end.
+        cells = [td.text.strip() for td in ad.find_all("td", class_=["msga2-o", "msga2-r"])]
+        year_fallback, engine_fallback, mileage_fallback, price_fallback = (["Nav"] * 4 + cells)[-4:]
 
         img_elem = ad.find("img", class_="isfoto")
         img_url = img_elem["src"] if img_elem else "Nav attēla"

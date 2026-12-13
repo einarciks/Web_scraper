@@ -1,13 +1,15 @@
 from statistics import median
 
 import streamlit as st
-from webscaper import get_cars
+from webscaper import get_cars, get_models
 from database import CarRepository
 from Options import BodyTypeOptions, CarMakes
 from ui import CSS, card_html, chips_html, format_number
 
 
 PAGE_SIZE = 10
+# For this long a search is answered from the database instead of SS.lv.
+CACHE_HOURS = 1
 ENGINE_SIZES = [""] + [value / 10 for value in (
     0, 1, 3, *range(5, 41), *range(42, 51), *range(52, 65), 66, 68, 70, 73,
 )]
@@ -70,12 +72,39 @@ def describe_filters(min_year, max_year, min_price, max_price, min_cap, max_cap,
     return [part for part in parts if part]
 
 
+@st.cache_data(ttl=24 * 60 * 60, show_spinner="Loading models...")
+def load_models(make_slug):
+    return get_models(make_slug)
+
+
+def select_model(make_slug):
+    """Draw the model list of the chosen make; return (model slug, shown name)."""
+    models = {}
+    if make_slug:
+        try:
+            models = load_models(make_slug)
+        except Exception as error:
+            # ASCII only: a redirected Windows console cannot print Latvian letters.
+            print(f"Could not load models for {make_slug}: {ascii(error)}")
+            st.caption("Couldn't load the model list from SS.lv, so type the model yourself.")
+    choice = st.selectbox(
+        "Model", list(models), index=None, accept_new_options=True, disabled=not make_slug,
+        placeholder="All models" if make_slug else "Choose a make first",
+        key=f"model_{make_slug}",
+    )
+    name = (choice or "").strip()
+    slugs = {label.lower(): slug for label, slug in models.items()}
+    return slugs.get(name.lower(), name.lower().replace(" ", "-")), name
+
+
 def render_search_form():
-    """Draw the sidebar form; return (submitted, make, model, field values)."""
-    with st.sidebar, st.form("car_search_form", clear_on_submit=False, border=False):
+    """Draw the sidebar; return (submitted, make, model, model name, field values)."""
+    with st.sidebar:
         st.header("Find a car")
+        # Outside the form, so that choosing a make updates the model list at once.
         marka = st.selectbox("Make", list(CarMakes.keys()), key="make_input")
-        modelis = st.text_input("Model", placeholder="e.g. X5, A4", key="model_input")
+        modelis, model_name = select_model(CarMakes[marka])
+    with st.sidebar, st.form("car_search_form", clear_on_submit=False, border=False):
         submit = st.form_submit_button("Search", type="primary", width="stretch")
 
         st.caption("Optional filters")
@@ -101,34 +130,61 @@ def render_search_form():
         values["gearbox"] = st.multiselect("Gearbox", options=["Automatic", "Manual"])
         values["body_type"] = st.multiselect("Body type", options=list(BodyTypeOptions.keys()))
         values["color"] = st.multiselect("Color", options=COLORS)
-    return submit, marka, modelis, values
+    return submit, marka, modelis, model_name, values
 
 
-def run_search(marka, modelis, values):
+def scrape(repository, marka, modelis):
+    """Load one make/model from SS.lv into the database; return the scrape result."""
     progress_bar = st.progress(0.0, text="Loading SS.lv pages...")
 
     def show_progress(stage, done, total):
         label = "Loading SS.lv pages" if stage == "pages" else "Processing listings"
         progress_bar.progress(done / total if total else 1.0, text=f"{label}: {done}/{total}")
 
-    make, model = marka.strip().lower(), modelis.strip().lower()
-    filters = dict(values, make=make, model=model,
-                   body_type=[BodyTypeOptions[value] for value in values["body_type"]])
-
     with st.spinner("Searching..."):
         # SS.lv URLs use their own make names, e.g. "mercedes" for Mercedes-Benz.
-        scraped_cars = get_cars(CarMakes[marka] or "", model.replace(" ", "-"), progress=show_progress)
-        with CarRepository() as repository:
-            repository.save_cars(scraped_cars, marka, modelis)
-            if scraped_cars.is_complete:
-                repository.remove_missing_cars(marka, modelis, scraped_cars.seen_ids)
-            results = repository.search(**filters)
+        scraped_cars = get_cars(CarMakes[marka], modelis, progress=show_progress)
+        repository.save_cars(scraped_cars, marka, modelis)
+        if scraped_cars.is_complete:
+            repository.remove_missing_cars(marka, modelis, scraped_cars.seen_ids)
+            repository.save_search(marka, modelis, scraped_cars.seen_ids)
     progress_bar.empty()
+    return scraped_cars
+
+
+def run_search(marka, modelis, model_name, values, refresh=False):
+    filters = dict(values, body_type=[BodyTypeOptions[value] for value in values["body_type"]])
+    age, incomplete = None, False
+
+    with CarRepository() as repository:
+        if not marka:
+            # There is nothing to load without a make, so show everything saved.
+            results = repository.search(**filters)
+        else:
+            saved = None if refresh else repository.get_search(marka, modelis, CACHE_HOURS)
+            if saved:
+                listing_ids, age = saved
+            else:
+                scraped_cars = scrape(repository, marka, modelis)
+                incomplete = not scraped_cars.is_complete
+                listing_ids, age = (None, None) if incomplete else (scraped_cars.seen_ids, 0)
+            if listing_ids is None:
+                # SS.lv failed: fall back to whatever was saved earlier.
+                results = repository.search(make=marka, model=modelis, **filters)
+            else:
+                results = repository.search(listing_ids=listing_ids, **filters)
+
     st.session_state["results"] = results
-    st.session_state["search_title"] = f"{marka} {modelis.strip().upper()}".strip() or "All cars"
+    st.session_state["last_search"] = (marka, modelis, model_name, values)
+    st.session_state["data_age"] = age
+    st.session_state["search_title"] = f"{marka} {model_name}".strip() or "All cars"
     st.session_state["search_filters"] = describe_filters(**values)
-    st.session_state["incomplete"] = not scraped_cars.is_complete
+    st.session_state["incomplete"] = incomplete
     st.session_state["page"] = 0
+
+
+def request_refresh():
+    st.session_state["refresh"] = True
 
 
 def render_summary(cars):
@@ -159,6 +215,11 @@ def render_results():
         st.markdown(chips_html(st.session_state["search_filters"]), unsafe_allow_html=True)
     if st.session_state["incomplete"]:
         st.warning("Not everything could be loaded from SS.lv, so some results may be missing or outdated.")
+    age = st.session_state["data_age"]
+    if age is not None:
+        info_col, button_col = st.columns([3, 1], vertical_alignment="center")
+        info_col.caption(f"Updated from SS.lv {'just now' if age == 0 else f'{age} min ago'}")
+        button_col.button("Refresh from SS.lv", on_click=request_refresh, width="stretch")
 
     if not cars:
         st.info("No cars match this search. Try removing some filters.")
@@ -189,7 +250,7 @@ def main():
     st.title("🚗 Car Search")
     st.caption("SS.lv meklētājs")
 
-    submit, marka, modelis, values = render_search_form()
+    submit, marka, modelis, model_name, values = render_search_form()
 
     range_errors = [
         f"{label} From is greater than {label} To"
@@ -201,11 +262,13 @@ def main():
         )
         if low is not None and high is not None and low > high
     ]
-    if submit and range_errors:
+    if st.session_state.pop("refresh", False):
+        run_search(*st.session_state["last_search"], refresh=True)
+    elif submit and range_errors:
         for error in range_errors:
             st.warning(error)
     elif submit:
-        run_search(marka, modelis, values)
+        run_search(marka, modelis, model_name, values)
 
     if "results" in st.session_state:
         render_results()
