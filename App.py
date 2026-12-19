@@ -1,3 +1,4 @@
+from datetime import date
 from statistics import median
 
 import streamlit as st
@@ -10,6 +11,8 @@ from ui import CSS, card_html, chips_html, format_number
 PAGE_SIZE = 10
 # For this long a search is answered from the database instead of SS.lv.
 CACHE_HOURS = 1
+# With more ads than this unreadable, the next search loads them from SS.lv again.
+MAX_FAILED_SHARE = 0.05
 ENGINE_SIZES = [""] + [value / 10 for value in (
     0, 1, 3, *range(5, 41), *range(42, 51), *range(52, 65), 66, 68, 70, 73,
 )]
@@ -117,7 +120,8 @@ def render_search_form():
             values[high_key] = high_col.number_input(
                 f"{title} to", value=None, placeholder="Any", **options)
 
-        number_pair("Year", "min_year", "max_year", min_value=1900, max_value=2026, step=1)
+        number_pair("Year", "min_year", "max_year", min_value=1900,
+                    max_value=date.today().year + 1, step=1)
         number_pair("Price €", "min_price", "max_price", min_value=0, step=100)
         number_pair("Mileage km", "min_mileage", "max_mileage", min_value=0, step=1000)
 
@@ -134,7 +138,10 @@ def render_search_form():
 
 
 def scrape(repository, marka, modelis):
-    """Load one make/model from SS.lv into the database; return the scrape result."""
+    """Load one make/model from SS.lv into the database.
+
+    Return the scrape result and the number of ads whose page could not be read.
+    """
     progress_bar = st.progress(0.0, text="Loading SS.lv pages...")
 
     def show_progress(stage, done, total):
@@ -145,16 +152,20 @@ def scrape(repository, marka, modelis):
         # SS.lv URLs use their own make names, e.g. "mercedes" for Mercedes-Benz.
         scraped_cars = get_cars(CarMakes[marka], modelis, progress=show_progress)
         repository.save_cars(scraped_cars, marka, modelis)
-        if scraped_cars.is_complete:
+        found = len(scraped_cars.seen_ids)
+        failed = found - sum(not car.get("partial") for car in scraped_cars)
+        # An empty list may mean a wrong model name or a blocked page, so keep the data.
+        if scraped_cars.is_complete and found:
             repository.remove_missing_cars(marka, modelis, scraped_cars.seen_ids)
-            repository.save_search(marka, modelis, scraped_cars.seen_ids)
+            if failed <= found * MAX_FAILED_SHARE:
+                repository.save_search(marka, modelis, scraped_cars.seen_ids)
     progress_bar.empty()
-    return scraped_cars
+    return scraped_cars, failed
 
 
 def run_search(marka, modelis, model_name, values, refresh=False):
     filters = dict(values, body_type=[BodyTypeOptions[value] for value in values["body_type"]])
-    age, incomplete = None, False
+    age, incomplete, nothing_found, failed = None, False, False, 0
 
     with CarRepository() as repository:
         if not marka:
@@ -165,11 +176,13 @@ def run_search(marka, modelis, model_name, values, refresh=False):
             if saved:
                 listing_ids, age = saved
             else:
-                scraped_cars = scrape(repository, marka, modelis)
+                scraped_cars, failed = scrape(repository, marka, modelis)
                 incomplete = not scraped_cars.is_complete
-                listing_ids, age = (None, None) if incomplete else (scraped_cars.seen_ids, 0)
+                nothing_found = not incomplete and not scraped_cars.seen_ids
+                usable = not incomplete and not nothing_found
+                listing_ids, age = (scraped_cars.seen_ids, 0) if usable else (None, None)
             if listing_ids is None:
-                # SS.lv failed: fall back to whatever was saved earlier.
+                # Nothing usable from SS.lv: fall back to whatever was saved earlier.
                 results = repository.search(make=marka, model=modelis, **filters)
             else:
                 results = repository.search(listing_ids=listing_ids, **filters)
@@ -180,6 +193,8 @@ def run_search(marka, modelis, model_name, values, refresh=False):
     st.session_state["search_title"] = f"{marka} {model_name}".strip() or "All cars"
     st.session_state["search_filters"] = describe_filters(**values)
     st.session_state["incomplete"] = incomplete
+    st.session_state["nothing_found"] = nothing_found
+    st.session_state["failed"] = failed
     st.session_state["page"] = 0
 
 
@@ -215,13 +230,21 @@ def render_results():
         st.markdown(chips_html(st.session_state["search_filters"]), unsafe_allow_html=True)
     if st.session_state["incomplete"]:
         st.warning("Not everything could be loaded from SS.lv, so some results may be missing or outdated.")
+    if st.session_state["failed"]:
+        st.warning(f"Listings that could not be opened: {st.session_state['failed']}. "
+                   "They show only basic or earlier saved details.")
+    nothing_found = st.session_state["nothing_found"]
+    if nothing_found and cars:
+        st.warning("SS.lv returned no listings for this search, so these were saved earlier.")
     age = st.session_state["data_age"]
     if age is not None:
         info_col, button_col = st.columns([3, 1], vertical_alignment="center")
         info_col.caption(f"Updated from SS.lv {'just now' if age == 0 else f'{age} min ago'}")
         button_col.button("Refresh from SS.lv", on_click=request_refresh, width="stretch")
 
-    if not cars:
+    if not cars and nothing_found:
+        st.info("SS.lv has no listings for this make and model. Check the model name.")
+    elif not cars:
         st.info("No cars match this search. Try removing some filters.")
     else:
         render_summary(cars)
@@ -240,7 +263,6 @@ def render_results():
 
     if st.button("Clear results"):
         st.session_state.clear()
-        st.cache_data.clear()
         st.rerun()
 
 

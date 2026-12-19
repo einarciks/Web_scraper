@@ -14,6 +14,10 @@ def _number(value, decimal=False):
     if value is None:
         return None
     text = str(value).replace("\u00a0", " ")
+    # List pages shorten mileage to thousands, e.g. "393 thd." or "9.3 thd.".
+    thousands = re.search(r"(\d+(?:\.\d+)?)\s*thd", text)
+    if thousands:
+        return round(float(thousands.group(1)) * 1000)
     if not decimal:
         # SS.lv uses "," and spaces as thousands separators, e.g. "4,550 \u20ac".
         match = re.search(r"\d+", text.replace(",", "").replace(" ", ""))
@@ -28,7 +32,6 @@ COLOR_PREFIXES = {"Light blue": "Ligh"}
 
 class CarRepository:
     def __init__(self, path=DATABASE_PATH):
-        self.path = path
         self.connection = sqlite3.connect(path)
         self.connection.row_factory = sqlite3.Row
         self._create_schema()
@@ -66,7 +69,9 @@ class CarRepository:
         self._repair_numbers()
 
     def _repair_numbers(self):
-        """Re-parse numeric columns of rows saved by an older, buggy parser."""
+        """Once per database, re-parse numbers saved by an older, buggy parser."""
+        if self.connection.execute("PRAGMA user_version").fetchone()[0] >= 1:
+            return
         rows = self.connection.execute(
             "SELECT listing_id, year_text, year, mileage_text, mileage, price_text, price FROM cars"
         ).fetchall()
@@ -79,28 +84,40 @@ class CarRepository:
             self.connection.executemany(
                 "UPDATE cars SET year = ?, mileage = ?, price = ? WHERE listing_id = ?", updates
             )
-            self.connection.commit()
+        self.connection.execute("PRAGMA user_version = 1")
+        self.connection.commit()
 
     def save_cars(self, cars, make, model):
         """Insert new advertisements or refresh ones already in the database."""
-        rows = [(
-            str(car["id"]), make.lower(), model.lower(), car.get("title"),
-            car.get("year"), _number(car.get("year")),
-            car.get("engine"), _number(car.get("engine"), decimal=True),
-            car.get("mileage"), _number(car.get("mileage")),
-            car.get("price"), _number(car.get("price")), car.get("link"),
-            car.get("image"), json.dumps(car.get("images", [])), car.get("color"),
-            car.get("body_type"), car.get("gearbox"), car.get("inspection"),
-        ) for car in cars]
-        self.connection.executemany(
-            """
+        rows, partial_rows = [], []
+        for car in cars:
+            row = (
+                # Without a searched model ("All models") the ad link tells it.
+                str(car["id"]), make.lower(), model.lower() or car.get("model", ""), car.get("title"),
+                car.get("year"), _number(car.get("year")),
+                car.get("engine"), _number(car.get("engine"), decimal=True),
+                car.get("mileage"), _number(car.get("mileage")),
+                car.get("price"), _number(car.get("price")), car.get("link"),
+                car.get("image"), json.dumps(car.get("images", [])), car.get("color"),
+                car.get("body_type"), car.get("gearbox"), car.get("inspection"),
+            )
+            (partial_rows if car.get("partial") else rows).append(row)
+
+        insert = """
             INSERT INTO cars (
                 listing_id, make, model, title, year_text, year, engine_text,
                 engine_capacity, mileage_text, mileage, price_text, price, link,
                 image, images_json, color, body_type, gearbox, inspection
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        # An "All models" search keeps the model an earlier search gave the ad.
+        new_model = "excluded.model" if model else "COALESCE(NULLIF(cars.model, ''), excluded.model)"
+        # Ads whose own page failed must not overwrite what is already saved.
+        self.connection.executemany(insert + "ON CONFLICT(listing_id) DO NOTHING", partial_rows)
+        self.connection.executemany(
+            insert + f"""
             ON CONFLICT(listing_id) DO UPDATE SET
-                make=excluded.make, model=excluded.model, title=excluded.title,
+                make=excluded.make, model={new_model}, title=excluded.title,
                 year_text=excluded.year_text, year=excluded.year,
                 engine_text=excluded.engine_text, engine_capacity=excluded.engine_capacity,
                 mileage_text=excluded.mileage_text, mileage=excluded.mileage,
@@ -111,7 +128,6 @@ class CarRepository:
             """, rows,
         )
         self.connection.commit()
-        return len(rows)
 
     def save_search(self, make, model, listing_ids):
         """Remember the result of a complete SS.lv search."""
@@ -134,16 +150,17 @@ class CarRepository:
         return json.loads(row["listing_ids"]), max(0, int(row["age"]))
 
     def remove_missing_cars(self, make, model, active_ids):
-        """Remove cars absent from a complete SS.lv result set for one make/model."""
-        parameters = [make.lower(), model.lower()]
-        query = "DELETE FROM cars WHERE make = ? AND model = ?"
-        if active_ids:
-            placeholders = ",".join("?" for _ in active_ids)
-            query += f" AND listing_id NOT IN ({placeholders})"
-            parameters.extend(str(listing_id) for listing_id in active_ids)
-        cursor = self.connection.execute(query, parameters)
+        """Remove cars absent from a complete SS.lv result set.
+
+        An empty model means the result set covers every model of the make.
+        """
+        query = "DELETE FROM cars WHERE make = ? AND listing_id NOT IN (SELECT value FROM json_each(?))"
+        parameters = [make.lower(), json.dumps([str(i) for i in active_ids])]
+        if model:
+            query += " AND model = ?"
+            parameters.append(model.lower())
+        self.connection.execute(query, parameters)
         self.connection.commit()
-        return cursor.rowcount
 
     def search(self, make=None, model=None, min_year=None, max_year=None,
                min_price=None, max_price=None, min_cap=None, max_cap=None,

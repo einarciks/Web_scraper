@@ -6,19 +6,18 @@ The app scrapes current listings in real time, displays them in a clean layout a
 
 ## Features
 
-- Search cars by **make** (e.g., BMW, Audi, Volkswagen) and **model** (e.g., 320, A4, Golf)
-- Filter out cars by year, price, engine capacity and mileage
-- Real-time web scraping of SS.lv listings
-- Catalog view with **cards** (3 columns on desktop, responsive on mobile)
+- Choose a **make** and pick the **model** from the list SS.lv offers for it or type your own
+- Filter by year, price, mileage, engine capacity, gearbox, body type and color
+- Summary of the results and sorting by price, year or mileage
 - Direct links to the original SS.lv advertisements
 - Clean, modern UI
 
 
 ## Requirements
 
-- Python 3.8 or higher
+- Python 3.9 or higher
 - The following Python packages:
-  - `streamlit`
+  - `streamlit` (1.50 or newer)
   - `requests`
   - `beautifulsoup4`
 
@@ -26,4 +25,4 @@ The app scrapes current listings in real time, displays them in a clean layout a
 
 ## Installation
 
-Clone the repository/download the files (to run the programme type streamlit run App.py in the terminal) or visit https://webscrapingcars.streamlit.app/ (if the website is active at that moment)
+Clone the repository/download the files (to run the programme type streamlit run App.py in the terminal) or visit https://webscrapingcars.streamlit.app/

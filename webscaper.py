@@ -3,7 +3,7 @@ import requests
 from bs4 import BeautifulSoup
 from dataclasses import dataclass, field
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import time
+import unicodedata
 
 MAX_WORKERS = 10
 HEADERS = {
@@ -22,6 +22,13 @@ class CarDatabase:
         return iter(self.cars)
     def __len__(self):
         return len(self.cars)
+
+
+def log(message):
+    """Print without diacritics: a redirected Windows console cannot encode them."""
+    text = unicodedata.normalize("NFKD", str(message))
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    print(text.encode("ascii", "replace").decode("ascii"))
 
 
 def create_session():
@@ -58,50 +65,60 @@ def get_models(make_slug):
 
 
 def scrape_ad_details(link, session):
-    try:
-        response = session.get(link, timeout=10)
-        if response.status_code != 200:
-            return {}
-        
-        soup = BeautifulSoup(response.text, 'html.parser')
-        details = {}
+    """Return the details of one ad, or None if its page could not be read."""
+    for _ in range(2):
+        try:
+            response = session.get(link, timeout=10)
+            if response.status_code == 200:
+                details = parse_ad_details(response.text)
+                if details:
+                    return details
+            log(f"Kļūda: {link} (HTTP {response.status_code})")
+        except Exception as e:
+            log(f"Kļūda: {e}")
+    return None
 
-        field_map = {
-            "tdo_18": "year",
-            "tdo_15": "engine",
-            "tdo_16": "mileage",
-            "tdo_17": "color",
-            "tdo_32": "body_type",
-            "tdo_35": "gearbox",
-            "tdo_223": "inspection",
-            "tdo_8":  "price",
-        }
 
-        for td_id, field_name in field_map.items():
-            # Not only <td>: the price (tdo_8) is a <span>.
-            elem = soup.find(id=td_id)
-            if elem:
-                details[field_name] = elem.text.strip()
+def parse_ad_details(html):
+    soup = BeautifulSoup(html, 'html.parser')
+    details = {}
 
-        images = []
-        photo_divs = soup.find_all("div", class_="pic_dv_thumbnail")
-        for div in photo_divs:
-            photo_link = div.find("a", href=True)
-            img = div.find("img", class_="pic_thumbnail")
-            # SS.lv exposes an .800.jpg version through the gallery link and a
-            # low-resolution .t.jpg thumbnail through the image source.
-            if photo_link:
-                images.append(photo_link["href"])
-            elif img and img.get("src"):
-                images.append(img["src"])
-        
-        details["images"] = images
+    field_map = {
+        "tdo_18": "year",
+        "tdo_15": "engine",
+        "tdo_16": "mileage",
+        "tdo_17": "color",
+        "tdo_32": "body_type",
+        "tdo_35": "gearbox",
+        "tdo_223": "inspection",
+        "tdo_8":  "price",
+    }
 
-        return details
+    for td_id, field_name in field_map.items():
+        # Not only <td>: the price (tdo_8) is a <span>.
+        elem = soup.find(id=td_id)
+        if elem:
+            details[field_name] = elem.text.strip()
 
-    except Exception as e:
-        print(f"Kļūda: {e}")
-        return {}
+    # A page without a single field is not an ad page, e.g. a block notice.
+    if not details:
+        return None
+
+    images = []
+    photo_divs = soup.find_all("div", class_="pic_dv_thumbnail")
+    for div in photo_divs:
+        photo_link = div.find("a", href=True)
+        img = div.find("img", class_="pic_thumbnail")
+        # SS.lv exposes an .800.jpg version through the gallery link and a
+        # low-resolution .t.jpg thumbnail through the image source.
+        if photo_link:
+            images.append(photo_link["href"])
+        elif img and img.get("src"):
+            images.append(img["src"])
+    
+    details["images"] = images
+
+    return details
 
 
 def process_single_ad(ad, session):
@@ -125,6 +142,9 @@ def process_single_ad(ad, session):
         img_url = img_elem["src"] if img_elem else "Nav attēla"
 
         details = scrape_ad_details(link, session)
+        # "partial" rows carry only list page data and must not replace saved details.
+        partial = details is None
+        details = details or {}
 
         year    = details.get("year",    year_fallback)
         engine  = details.get("engine",  engine_fallback)
@@ -143,17 +163,19 @@ def process_single_ad(ad, session):
             "mileage":    mileage,
             "price":      price,
             "link":       link,
-            "image":      img_url,
             "color":      color,
             "body_type":  body_type,
             "gearbox":    gearbox,
             "inspection": inspection,
             "image":  details.get("images", [img_url])[0] if details.get("images") else img_url,
             "images": details.get("images", [img_url]),
+            # e.g. ".../transport/cars/bmw/325/abc.html" -> "325"
+            "model":   link.split("/")[-2],
+            "partial": partial,
         }
 
     except Exception as e:
-        print(f"Kļūda apstrādājot sludinājumu: {e}")
+        log(f"Kļūda apstrādājot sludinājumu: {e}")
         return None
 
 
@@ -166,10 +188,10 @@ def fetch_list_page(session, url, page):
     try:
         response = session.get(url, timeout=10)
     except requests.RequestException as error:
-        print(f"Kļūda ielādējot lapu {page}: {error}")
+        log(f"Kļūda ielādējot lapu {page}: {error}")
         return None
     if response.status_code != 200:
-        print(f"Kļūda ielādējot lapu {page}: HTTP {response.status_code}")
+        log(f"Kļūda ielādējot lapu {page}: HTTP {response.status_code}")
         return None
     # SS.lv redirects pages that no longer exist back to page 1.
     if not response.url.endswith(f"page{page}.html"):
@@ -188,11 +210,11 @@ def get_cars(marka, modelis, progress=None):
     try:
         response = session.get(base_url.format(1), timeout=10)
     except requests.RequestException as error:
-        print(f"Kļūda ielādējot SS.lv sarakstu: {error}")
+        log(f"Kļūda ielādējot SS.lv sarakstu: {error}")
         database.is_complete = False
         return database
     if response.status_code != 200:
-        print(f"Kļūda ielādējot SS.lv sarakstu: HTTP {response.status_code}")
+        log(f"Kļūda ielādējot SS.lv sarakstu: HTTP {response.status_code}")
         database.is_complete = False
         return database
     soup = BeautifulSoup(response.text, 'html.parser')
@@ -209,7 +231,7 @@ def get_cars(marka, modelis, progress=None):
         ]
         last_page = max(page_numbers) if page_numbers else 1
 
-    print(f"Atrastas {last_page} lapas — {marka.upper()} {modelis.upper()}")
+    log(f"Atrastas {last_page} lapas - {marka.upper()} {modelis.upper()}")
 
     # 1. solis — savācam visus sludinājumus no visām lapām (1. lapa jau ielādēta)
     ads_by_page = {1: find_ads(soup)}
@@ -239,7 +261,7 @@ def get_cars(marka, modelis, progress=None):
                 database.seen_ids.add(ad_id)
                 all_ads.append(ad)
 
-    print(f"Kopā {len(all_ads)} sludinājumi — sākam paralēlo apstrādi...")
+    log(f"Kopā {len(all_ads)} sludinājumi - sākam paralēlo apstrādi...")
 
     # 2. solis — paralēli atverams katru sludinājumu
     report("ads", 0, len(all_ads))
@@ -257,8 +279,8 @@ def get_cars(marka, modelis, progress=None):
                 database.add(result)
             report("ads", completed, len(all_ads))
             if completed % 10 == 0:
-                print(f"  Apstrādāti {completed}/{len(all_ads)}...")
+                log(f"  Apstrādāti {completed}/{len(all_ads)}...")
 
     session.close()
-    print(f"Pabeigts! Atrasti {len(database)} sludinājumi.")
+    log(f"Pabeigts! Atrasti {len(database)} sludinājumi.")
     return database
